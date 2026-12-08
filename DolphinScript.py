@@ -90,65 +90,135 @@ def set_value(new_val: float):
     """
     FILE_PATH.write_text(str(float(new_val)))
 
+# Print speed / RaceCompletion / currentLap / race_position about once per second (wall clock).
+# Set to False to silence it. Has no effect on training or rewards.
+DEBUG_MEMORY_PRINT = True
+DEBUG_PRINT_INTERVAL_SECONDS = 1.0
+
+# The game ID is stored as 6 ASCII bytes at the very start of Wii main memory.
+GAME_ID_ADDRESS = 0x80000000
+
+# The three static pointers that every memory pointer chain starts from.
+# Only these base addresses differ between regions; the offsets after them are identical.
+# Sources (community Gecko code sources that define each pointer per region):
+#   race_info     (RaceInfo / RaceManager sInstance):
+#       SeekyCt/mkw-gecko-codes, formula-kart-dc-handling.s  (".set RACEINFO, ...")
+#   player_holder (PlayerHolder / KartObjectManager):
+#       mariokartwii.com thread 990, "Universal Meter [SwareJonge]"  (".set PlayerHolder, ...")
+#   item_holder   (ItemHolder / ItemDirector):
+#       mariokartwii.com thread 2022, "Call Item Function Anytime"  (".set ItemHolder, ...")
+REGION_BASE_ADDRESSES = {
+    "RMCP01": {  # Europe / PAL  (the version this repo was originally written for)
+        "race_info": 0x809BD730,
+        "player_holder": 0x809C18F8,
+        "item_holder": 0x809C3618,
+    },
+    "RMCE01": {  # North America / NTSC-U
+        "race_info": 0x809B8F70,
+        "player_holder": 0x809BD110,
+        "item_holder": 0x809BEE20,
+    },
+    # Japan and Korea, from the same three sources. Untested in this repo.
+    "RMCJ01": {
+        "race_info": 0x809BC790,
+        "player_holder": 0x809C0958,
+        "item_holder": 0x809C2678,
+    },
+    "RMCK01": {
+        "race_info": 0x809ABD70,
+        "player_holder": 0x809AFF38,
+        "item_holder": 0x809B1C58,
+    },
+}
+
+_detected_game_id = None
+
+
+def read_game_id() -> str:
+    """Read the 6-character game ID (e.g. "RMCE01") from the start of game memory."""
+    raw = bytes(memory.read_u8(GAME_ID_ADDRESS + i) for i in range(6))
+    return raw.decode("ascii", errors="replace")
+
+
+def get_base_addresses() -> dict:
+    """Return the base addresses for the region of the game that is currently running."""
+    global _detected_game_id
+    game_id = read_game_id()
+    if game_id not in REGION_BASE_ADDRESSES:
+        raise RuntimeError(
+            f"Unsupported game ID {game_id!r} at 0x{GAME_ID_ADDRESS:08X}. "
+            f"Supported: {', '.join(REGION_BASE_ADDRESSES)}"
+        )
+    if game_id != _detected_game_id:
+        print(f"Detected game ID {game_id}, using its memory base addresses")
+        _detected_game_id = game_id
+    return REGION_BASE_ADDRESSES[game_id]
+
+
 class Memory:
     class Addresses:
         def __init__(self):
+            bases = get_base_addresses()
+            race_info = bases["race_info"]
+            player_holder = bases["player_holder"]
+            item_holder = bases["item_holder"]
+
             # RaceManagerPlayer
-            self.RaceCompletion = self.resolve_address(0x809BD730, [0xC, 0x0, 0xC])
+            self.RaceCompletion = self.resolve_address(race_info, [0xC, 0x0, 0xC])
             # LapCompletion was on a per-checkpoint basis, RaceCompletion is interpolated
 
-            self.currentLap = self.resolve_address(0x809BD730, [0xC, 0x0, 0x24])
-            self.countdownTimer = self.resolve_address(0x809BD730, [0x22])
-            self.stage = self.resolve_address(0x809BD730, [0x28])
+            self.currentLap = self.resolve_address(race_info, [0xC, 0x0, 0x24])
+            self.countdownTimer = self.resolve_address(race_info, [0x22])
+            self.stage = self.resolve_address(race_info, [0x28])
 
             # KartDynamics - Iterate 3 times with 4 bytes offset to get X, Y and Z.
-            self.position = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x8, 0x90, 0x18])
-            self.acceleration_KartDynamics = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x8, 0x90, 0x4, 0x80])
-            self.mainRotation = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x8, 0x90, 0x4, 0xF0])
-            self.internalVelocity = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x8, 0x90, 0x4, 0x14C])
-            self.externalVelocity = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x8, 0x90, 0x4, 0x74])
-            self.angularVelocity = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x8, 0x90, 0x4, 0xA4])
-            self.velocity = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x8, 0x90, 0x4, 0xD4])
+            self.position = self.resolve_address(player_holder, [0x20, 0x0, 0x0, 0x8, 0x90, 0x18])
+            self.acceleration_KartDynamics = self.resolve_address(player_holder, [0x20, 0x0, 0x0, 0x8, 0x90, 0x4, 0x80])
+            self.mainRotation = self.resolve_address(player_holder, [0x20, 0x0, 0x0, 0x8, 0x90, 0x4, 0xF0])
+            self.internalVelocity = self.resolve_address(player_holder, [0x20, 0x0, 0x0, 0x8, 0x90, 0x4, 0x14C])
+            self.externalVelocity = self.resolve_address(player_holder, [0x20, 0x0, 0x0, 0x8, 0x90, 0x4, 0x74])
+            self.angularVelocity = self.resolve_address(player_holder, [0x20, 0x0, 0x0, 0x8, 0x90, 0x4, 0xA4])
+            self.velocity = self.resolve_address(player_holder, [0x20, 0x0, 0x0, 0x8, 0x90, 0x4, 0xD4])
 
             # KartMove
-            self.speed = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x28, 0x20])
-            self.acceleration_KartMove = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x28, 0x30])
-            self.miniturboCharge = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x44, 0xFE])
+            self.speed = self.resolve_address(player_holder, [0x20, 0x0, 0x0, 0x28, 0x20])
+            self.acceleration_KartMove = self.resolve_address(player_holder, [0x20, 0x0, 0x0, 0x28, 0x30])
+            self.miniturboCharge = self.resolve_address(player_holder, [0x20, 0x0, 0x44, 0xFE])
 
             # Can be used as a mushroom timer as well
-            self.offroadInvincibility = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x28, 0x148])
+            self.offroadInvincibility = self.resolve_address(player_holder, [0x20, 0x0, 0x0, 0x28, 0x148])
 
-            self.wheelieFrames = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x28, 0x2A8])
-            self.wheelieCooldown = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x28, 0x2B6])
-            self.leanRot = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x28, 0x294])
+            self.wheelieFrames = self.resolve_address(player_holder, [0x20, 0x0, 0x0, 0x28, 0x2A8])
+            self.wheelieCooldown = self.resolve_address(player_holder, [0x20, 0x0, 0x0, 0x28, 0x2B6])
+            self.leanRot = self.resolve_address(player_holder, [0x20, 0x0, 0x0, 0x28, 0x294])
 
             # KartState
-            self.bitfield2 = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x4, 0xC])
+            self.bitfield2 = self.resolve_address(player_holder, [0x20, 0x0, 0x0, 0x4, 0xC])
 
             # KartCollide
-            self.surfaceFlags = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x18, 0x18, 0x2C])
+            self.surfaceFlags = self.resolve_address(player_holder, [0x20, 0x0, 0x0, 0x18, 0x18, 0x2C])
 
             # Misc
-            self.mushroomCount = self.resolve_address(0x809C3618, [0x14, 0x90])
-            self.hopPos = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x44, 0x22C])
+            self.mushroomCount = self.resolve_address(item_holder, [0x14, 0x90])
+            self.hopPos = self.resolve_address(player_holder, [0x20, 0x0, 0x44, 0x22C])
 
             # I added
-            self.mt_boost_timer = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x28, 0x102])
-            self.airtime = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x4, 0x1C])
-            self.allmt = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x28, 0x10C])
-            self.mush_and_boost = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x28, 0x110])
-            self.floor_collision_count = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x18, 0x40])
-            self.race_position = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x18, 0x3C])
-            self.respawn_timer = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x18, 0x18, 0x48])
+            self.mt_boost_timer = self.resolve_address(player_holder, [0x20, 0x0, 0x0, 0x28, 0x102])
+            self.airtime = self.resolve_address(player_holder, [0x20, 0x0, 0x0, 0x4, 0x1C])
+            self.allmt = self.resolve_address(player_holder, [0x20, 0x0, 0x0, 0x28, 0x10C])
+            self.mush_and_boost = self.resolve_address(player_holder, [0x20, 0x0, 0x0, 0x28, 0x110])
+            self.floor_collision_count = self.resolve_address(player_holder, [0x20, 0x0, 0x0, 0x18, 0x40])
+            self.race_position = self.resolve_address(player_holder, [0x20, 0x0, 0x0, 0x18, 0x3C])
+            self.respawn_timer = self.resolve_address(player_holder, [0x20, 0x0, 0x0, 0x18, 0x18, 0x48])
 
             # this is called m_types in KartPhysics->CollisionGroup->CollisionData
-            self.wall_collide = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x8, 0x90, 0x8, 0x8])
+            self.wall_collide = self.resolve_address(player_holder, [0x20, 0x0, 0x0, 0x8, 0x90, 0x8, 0x8])
 
-            self.soft_speed_limit = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x28, 0x18])
+            self.soft_speed_limit = self.resolve_address(player_holder, [0x20, 0x0, 0x0, 0x28, 0x18])
 
-            self.trickableTimer = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x4, 0xA6])
+            self.trickableTimer = self.resolve_address(player_holder, [0x20, 0x0, 0x0, 0x4, 0xA6])
 
-            self.trick_cooldown = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x28, 0x258, 0x38])
+            self.trick_cooldown = self.resolve_address(player_holder, [0x20, 0x0, 0x0, 0x28, 0x258, 0x38])
 
         @staticmethod
         def resolve_address(base_address, offsets):
@@ -304,6 +374,8 @@ class DolphinInstance:
 
         self.reset_frame_buffer = False
 
+        self.last_debug_print_time = 0.0
+
         self.env_id = id
 
         self.framestack = 4
@@ -414,6 +486,24 @@ class DolphinInstance:
         self.mem_touching_offroad = self.memory_tracker.isTouchingOffroad
 
         self.mem_race_stage = self.memory_tracker.stage
+
+    def debug_print_memory(self):
+        """Print a few memory values roughly once per second so they can be sanity-checked.
+        Only reads values already fetched by get_mem_values(); changes nothing."""
+        if not DEBUG_MEMORY_PRINT:
+            return
+        now = time.monotonic()
+        if now - self.last_debug_print_time < DEBUG_PRINT_INTERVAL_SECONDS:
+            return
+        self.last_debug_print_time = now
+        print(
+            f"[env {self.env_id} | {_detected_game_id}] "
+            f"speed={self.mem_speed:7.2f}  "
+            f"RaceCompletion={self.mem_race_com:.4f}  "
+            f"currentLap={self.memory_tracker.currentLap}  "
+            f"race_position={self.mem_race_pos}  "
+            f"stage={self.mem_race_stage}"
+        )
 
     def reset(self):
 
@@ -573,6 +663,7 @@ while True:
             await event.frameadvance()
 
         rewardN, terminalN, trunN = env.get_reward_terminal_trun()
+        env.debug_print_memory()
 
         if not terminal and not trun:
             terminal = terminal or terminalN
