@@ -1,5 +1,7 @@
 from __future__ import annotations
 import time
+# recorded before the slow imports, so a stop request made while BTR.py is still starting isn't mistaken for a stale one
+_PROCESS_START_TIME = time.time()
 import argparse
 import multiprocessing as mp
 import os
@@ -1144,6 +1146,20 @@ def format_arguments(arg_string):
 RESUME_CHECKPOINT_NAME = "resume_checkpoint.pt"
 CHECKPOINT_EVERY_SECONDS = 30 * 60
 
+# The control panel creates this file to ask for the same graceful stop as Ctrl+C.
+# Absolute path, because main() changes into the run folder.
+STOP_REQUEST_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stop_request.flag")
+
+
+def remove_stop_request_file(only_if_stale=False):
+    """Deletes the stop-request file. With only_if_stale, only if it was created before this process started."""
+    try:
+        if only_if_stale and os.path.getmtime(STOP_REQUEST_FILE) >= _PROCESS_START_TIME:
+            return
+        os.remove(STOP_REQUEST_FILE)
+    except FileNotFoundError:
+        pass
+
 
 def find_latest_run_dir(agent_name):
     """
@@ -1316,6 +1332,9 @@ def main():
     if args.resume and args.testing:
         parser.error("--resume can't be used with --testing (testing runs don't create a run folder)")
 
+    # a stop request left over from an earlier session must not stop this one
+    remove_stop_request_file(only_if_stale=True)
+
     arg_string = non_default_args(args, parser)
     formatted_string = format_arguments(arg_string)
     print(formatted_string)
@@ -1461,6 +1480,9 @@ def main():
 
     try:
         while steps < n_steps:
+            if not stop_requested and os.path.exists(STOP_REQUEST_FILE):
+                print("Stop requested from the control panel: saving a checkpoint, then closing Dolphin.", flush=True)
+                stop_requested = True
             if stop_requested:
                 break
 
@@ -1573,6 +1595,7 @@ def main():
                                                    current_eval=current_eval), scores, scores_fname)
         finally:
             shutdown_dolphins(env)
+            remove_stop_request_file()
         print("Training stopped. Continue later with the same command plus --resume.", flush=True)
         return
 
