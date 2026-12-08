@@ -216,7 +216,12 @@ class DolphinEnv:
             raise RuntimeError(f"The operating system '{platform_name}' is not supported.")
 
         print(f"[Master] Opening File: {cmd}")
-        self.processes[i] = subprocess.Popen(cmd)
+        # Start Dolphin in its own process group so a Ctrl+C in the training terminal doesn't kill it
+        # directly: BTR.py catches Ctrl+C, saves a checkpoint and then closes the Dolphin instances itself.
+        if platform_name == "Windows":
+            self.processes[i] = subprocess.Popen(cmd, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+        else:
+            self.processes[i] = subprocess.Popen(cmd, start_new_session=True)
 
         # wait for that slave to connect on our pre-bound socket
         print(f"[Master] Waiting for Dolphin {i} to connect…")

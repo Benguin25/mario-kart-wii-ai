@@ -3,6 +3,8 @@ import time
 import argparse
 import multiprocessing as mp
 import os
+import re
+import signal
 import torch
 import torch as T
 import torch.nn.functional as F
@@ -910,6 +912,10 @@ class Agent:
         self.env_steps = 0
         self.grad_steps = 0
 
+        # Only used after --resume: the replay buffer isn't saved, so learning waits until env_steps
+        # reaches this value (min_sampling_size fresh transitions). Stays 0 on a fresh run.
+        self.learning_paused_until = 0
+
         self.replay_ratio_cnt = 0
         self.eval_mode = False
 
@@ -963,6 +969,9 @@ class Agent:
         if self.env_steps == self.min_sampling_size + 100:
             print("Training is running successfully!")
 
+        if self.learning_paused_until > 0 and self.env_steps == self.learning_paused_until:
+            print("Replay buffer refilled after resuming, learning has restarted.")
+
     def replace_target_network(self):
         self.tgt_net.load_state_dict(self.net.state_dict())
 
@@ -984,7 +993,7 @@ class Agent:
                 self.learn_call()
 
     def learn_call(self):
-        if self.env_steps < self.min_sampling_size:
+        if self.env_steps < self.min_sampling_size or self.env_steps < self.learning_paused_until:
             return
 
         self.reset_noise(self.tgt_net)
@@ -1116,7 +1125,7 @@ def non_default_args(args, parser):
         user_val = getattr(args, arg)
         default_val = parser.get_default(arg)
         if user_val != default_val and default_val != "NameThisGame" and arg != "include_evals" and arg != "eval_envs"\
-                and arg != "num_eval_episodes" and arg != "analy":
+                and arg != "num_eval_episodes" and arg != "analy" and arg != "resume":
 
             result.append(f"{arg}={user_val}")
     return ', '.join(result)
@@ -1128,6 +1137,136 @@ def format_arguments(arg_string):
     arg_string = arg_string.replace('False', '0')
     arg_string = arg_string.replace(', ', '_')
     return arg_string
+
+
+############## Stop / resume support
+
+RESUME_CHECKPOINT_NAME = "resume_checkpoint.pt"
+CHECKPOINT_EVERY_SECONDS = 30 * 60
+
+
+def find_latest_run_dir(agent_name):
+    """
+    Run folders are named agent_name, agent_name_1, agent_name_2, ... (see main()).
+    Returns the one with the highest number, i.e. the most recently created, or None.
+    """
+    pattern = re.compile(re.escape(agent_name) + r"(?:_(\d+))?")
+    latest_dir, latest_counter = None, -1
+    for entry in os.listdir("."):
+        match = pattern.fullmatch(entry)
+        if match and os.path.isdir(entry):
+            counter = int(match.group(1)) if match.group(1) else 0
+            if counter > latest_counter:
+                latest_dir, latest_counter = entry, counter
+    return latest_dir
+
+
+def save_resume_checkpoint(agent, loop_state, scores, scores_fname):
+    """
+    Saves everything needed to continue training except the replay buffer.
+    Written to a temporary file first, so a crash mid-save never corrupts the previous checkpoint.
+    """
+    checkpoint = {
+        "net": agent.net.state_dict(),
+        "tgt_net": agent.tgt_net.state_dict(),
+        "optimizer": agent.optimizer.state_dict(),
+        "env_steps": agent.env_steps,
+        "grad_steps": agent.grad_steps,
+        "replay_period_cnt": agent.replay_period_cnt,
+        "epsilon": float(agent.epsilon.eps),
+        # main loop counters (steps, episodes, next_eval, current_eval)
+        "loop_state": {k: int(v) for k, v in loop_state.items()},
+        # plain Python numbers so torch.load works with weights_only=True
+        "scores": [[float(score), int(step)] for score, step in scores],
+    }
+    tmp_path = RESUME_CHECKPOINT_NAME + ".tmp"
+    torch.save(checkpoint, tmp_path)
+    os.replace(tmp_path, RESUME_CHECKPOINT_NAME)
+
+    # keep the scores file up to date with everything recorded so far
+    np.save(scores_fname, np.array(scores))
+    print(f"Saved resume checkpoint at {loop_state['steps']} steps "
+          f"(agent env steps {agent.env_steps}, grad steps {agent.grad_steps}, epsilon {agent.epsilon.eps:.4f})",
+          flush=True)
+
+
+def load_resume_checkpoint(agent):
+    """Loads a checkpoint written by save_resume_checkpoint into the agent. Returns (loop_state, scores)."""
+    checkpoint = torch.load(RESUME_CHECKPOINT_NAME, map_location=agent.device)
+
+    agent.net.load_state_dict(checkpoint["net"])
+    agent.tgt_net.load_state_dict(checkpoint["tgt_net"])
+    agent.optimizer.load_state_dict(checkpoint["optimizer"])
+    agent.env_steps = checkpoint["env_steps"]
+    agent.grad_steps = checkpoint["grad_steps"]
+    agent.replay_period_cnt = checkpoint["replay_period_cnt"]
+    agent.epsilon.eps = checkpoint["epsilon"]
+
+    # The replay buffer starts empty, so don't learn until it holds as many fresh transitions as a new run
+    # collects before it starts learning. Sampling from an empty buffer would crash.
+    agent.learning_paused_until = agent.env_steps + agent.min_sampling_size
+
+    print(f"Resumed from checkpoint at {checkpoint['loop_state']['steps']} steps "
+          f"(agent env steps {agent.env_steps}, grad steps {agent.grad_steps}, epsilon {agent.epsilon.eps:.4f}). "
+          f"Learning restarts after {agent.min_sampling_size} new transitions refill the replay buffer.",
+          flush=True)
+    return checkpoint["loop_state"], checkpoint["scores"]
+
+
+def shutdown_dolphins(env):
+    """
+    Closes the Dolphin instances started by this run, like kill_dolphins.py does, but only ours:
+    any process running from this project's dolphin0, dolphin1, ... folders, plus the PIDs the
+    instances reported. A Dolphin you opened yourself elsewhere is left alone.
+    """
+    try:
+        import psutil
+    except ImportError:
+        print("psutil is not installed, so Dolphin could not be closed automatically. Run kill_dolphins.py.")
+        return
+
+    dolphin_dirs = [os.path.normcase(str((env.project_folder / f"dolphin{i}").resolve())) + os.sep
+                    for i in range(env.num_envs)]
+    own_pid = os.getpid()
+
+    to_kill = []
+    for proc in psutil.process_iter(["exe"]):
+        if proc.pid == own_pid:
+            continue
+        exe = proc.info.get("exe")
+        exe = os.path.normcase(exe) if exe else ""
+        if proc.pid in env.script_pids or any(exe.startswith(d) for d in dolphin_dirs):
+            to_kill.append(proc)
+
+    for proc in to_kill:
+        try:
+            proc.kill()
+        except psutil.Error:
+            pass
+    psutil.wait_procs(to_kill, timeout=5)
+
+    # the "cmd /c" wrappers used to launch Dolphin on Windows
+    for p in env.processes:
+        if p is not None and p.poll() is None:
+            try:
+                p.kill()
+            except Exception:
+                pass
+
+    for conn in env.listeners:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    try:
+        env.shm.close()
+        env.shm.unlink()
+    except Exception:
+        pass
+
+    print(f"Closed {len(to_kill)} Dolphin process(es).", flush=True)
 
 
 def main():
@@ -1169,7 +1308,13 @@ def main():
     parser.add_argument('--eps_steps', type=int, default=2000000)
     parser.add_argument('--eps_disable', type=int, default=1)
 
+    # continue the most recent run folder for these arguments from its resume checkpoint
+    parser.add_argument('--resume', action='store_true')
+
     args = parser.parse_args()
+
+    if args.resume and args.testing:
+        parser.error("--resume can't be used with --testing (testing runs don't create a run folder)")
 
     arg_string = non_default_args(args, parser)
     formatted_string = format_arguments(arg_string)
@@ -1212,8 +1357,18 @@ def main():
     print("Agent Name:" + str(agent_name))
     testing = args.testing
 
-    # creates new directory for results and models
-    if not testing:
+    # creates new directory for results and models (or, with --resume, reuses the latest one)
+    if not testing and args.resume:
+        new_dir_name = find_latest_run_dir(agent_name)
+        if new_dir_name is None:
+            raise SystemExit(f"--resume: no run folder named {agent_name} (or {agent_name}_N) found here. "
+                             f"Run from the same folder with the same arguments as the original run.")
+        if not os.path.exists(os.path.join(new_dir_name, RESUME_CHECKPOINT_NAME)):
+            raise SystemExit(f"--resume: {new_dir_name} has no {RESUME_CHECKPOINT_NAME} yet "
+                             f"(one is written every 30 minutes and on Ctrl+C).")
+        print(f"Resuming in directory: {new_dir_name}")
+        os.chdir(new_dir_name)
+    elif not testing:
         counter = 0
         while True:
             if counter == 0:
@@ -1278,98 +1433,148 @@ def main():
         from torchsummary import summary
         summary(agent.net, (framestack, 75, 140))
 
-    while steps < n_steps:
-        steps += num_envs
+    scores_fname = agent_name + "Experiment.npy"
+
+    if args.resume:
+        loop_state, scores = load_resume_checkpoint(agent)
+        steps = loop_state["steps"]
+        episodes = loop_state["episodes"]
+        next_eval = loop_state["next_eval"]
+        current_eval = loop_state["current_eval"]
+        scores_temp = [s[0] for s in scores]
+        last_steps = steps
+
+    # Ctrl+C: the first press asks the loop to stop at the end of the current step (a clean point to save);
+    # a second press stops immediately, wherever the program is.
+    stop_requested = False
+
+    def handle_ctrl_c(signum, frame):
+        nonlocal stop_requested
+        if stop_requested:
+            raise KeyboardInterrupt
+        stop_requested = True
+        print("\nCtrl+C received: saving a checkpoint after this step, then closing Dolphin. "
+              "Press Ctrl+C again to stop immediately.", flush=True)
+
+    signal.signal(signal.SIGINT, handle_ctrl_c)
+    last_checkpoint_time = time.time()
+
+    try:
+        while steps < n_steps:
+            if stop_requested:
+                break
+
+            if not testing and time.time() - last_checkpoint_time >= CHECKPOINT_EVERY_SECONDS:
+                save_resume_checkpoint(agent, dict(steps=steps, episodes=episodes, next_eval=next_eval,
+                                                   current_eval=current_eval), scores, scores_fname)
+                last_checkpoint_time = time.time()
+
+            steps += num_envs
+            try:
+                action = agent.choose_action(observation)
+            except Exception as e:
+                print(f"Error: {e}")
+                print(f"Observation: {observation}")
+                raise Exception("Stop! Error Occurred")
+
+            env.step_async(action)
+            agent.learn()
+            observation_, reward, done_, trun_, info = env.step_wait()
+
+            for i in range(num_envs):
+                scores_count[i] += reward[i]
+                if done_[i] or trun_[i]:
+                    episodes += 1
+                    scores.append([scores_count[i], steps])
+                    scores_temp.append(scores_count[i])
+                    scores_count[i] = 0
+
+            # no clipping, be careful with using large rewards!
+            #reward = np.clip(reward, -1., 1.)
+
+            for stream in range(num_envs):
+
+                if info["Ignore"][stream]:
+                    continue
+
+                if info["First"][stream]:
+                    observation[stream] = observation_[stream]
+
+                next_obs = observation_[stream] if not trun_[stream] else np.array(info["final_observation"][stream])
+                agent.store_transition(observation[stream], action[stream], reward[stream], next_obs,
+                                       done_[stream], trun_[stream], stream=stream)
+
+            observation = observation_
+
+            if steps % 600 == 0 and len(scores) > 0:
+                avg_score = np.mean(scores_temp[-50:])
+                if episodes % 1 == 0:
+                    print('{} avg score {:.2f} total_timesteps {:.0f} fps {:.2f} games {}'
+                          .format(agent_name, avg_score, steps,
+                                  (steps - last_steps) / (time.time() - last_time), episodes), flush=True)
+                    last_steps = steps
+                    last_time = time.time()
+
+            # Evaluation
+            if steps >= next_eval or steps >= n_steps:
+
+                # save all models here
+                print("Saving Model...")
+                agent.save_model()
+
+                fname = agent_name + "Experiment.npy"
+                if not testing:
+                    np.save(fname, np.array(scores))
+
+                # Parameters
+                window = 200  # Smoothing window size
+
+                # Extract scores and steps
+                episode_scores = np.array([s[0] for s in scores])
+                episode_steps = np.array([s[1] for s in scores])
+
+                if len(scores) < window:
+                    print(f"Not enough episodes for a window size of {window}, reducing to {len(scores)}")
+                    window = len(scores)
+
+                # Compute moving average
+                cumsum = np.cumsum(np.insert(episode_scores, 0, 0))
+                moving_avg = (cumsum[window:] - cumsum[:-window]) / window
+
+                # X axis: use the 'steps' from the center of each window
+                avg_steps = episode_steps[window - 1:]
+
+                # Plot
+                plt.figure(figsize=(8, 5))
+                plt.plot(avg_steps, moving_avg, label=f'{window}-episode moving average')
+                plt.xlabel('Steps')
+                plt.ylabel('Score (smoothed)')
+                plt.title('Smoothed Episode Scores Over Time')
+                plt.grid(True)
+                plt.tight_layout()
+                plt.legend()
+
+                plt.savefig('scores_over_time_smoothed.png')
+                plt.close()
+
+                current_eval += 1
+
+                next_eval += eval_every
+    except KeyboardInterrupt:
+        print("\nSecond Ctrl+C: stopping immediately.", flush=True)
+        stop_requested = True
+
+    if stop_requested:
+        # ignore further Ctrl+C presses so the checkpoint and shutdown can't be cut short
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         try:
-            action = agent.choose_action(observation)
-        except Exception as e:
-            print(f"Error: {e}")
-            print(f"Observation: {observation}")
-            raise Exception("Stop! Error Occurred")
-
-        env.step_async(action)
-        agent.learn()
-        observation_, reward, done_, trun_, info = env.step_wait()
-
-        for i in range(num_envs):
-            scores_count[i] += reward[i]
-            if done_[i] or trun_[i]:
-                episodes += 1
-                scores.append([scores_count[i], steps])
-                scores_temp.append(scores_count[i])
-                scores_count[i] = 0
-
-        # no clipping, be careful with using large rewards!
-        #reward = np.clip(reward, -1., 1.)
-
-        for stream in range(num_envs):
-
-            if info["Ignore"][stream]:
-                continue
-
-            if info["First"][stream]:
-                observation[stream] = observation_[stream]
-
-            next_obs = observation_[stream] if not trun_[stream] else np.array(info["final_observation"][stream])
-            agent.store_transition(observation[stream], action[stream], reward[stream], next_obs,
-                                   done_[stream], trun_[stream], stream=stream)
-
-        observation = observation_
-
-        if steps % 600 == 0 and len(scores) > 0:
-            avg_score = np.mean(scores_temp[-50:])
-            if episodes % 1 == 0:
-                print('{} avg score {:.2f} total_timesteps {:.0f} fps {:.2f} games {}'
-                      .format(agent_name, avg_score, steps,
-                              (steps - last_steps) / (time.time() - last_time), episodes), flush=True)
-                last_steps = steps
-                last_time = time.time()
-
-        # Evaluation
-        if steps >= next_eval or steps >= n_steps:
-
-            # save all models here
-            print("Saving Model...")
-            agent.save_model()
-
-            fname = agent_name + "Experiment.npy"
             if not testing:
-                np.save(fname, np.array(scores))
-
-            # Parameters
-            window = 200  # Smoothing window size
-
-            # Extract scores and steps
-            episode_scores = np.array([s[0] for s in scores])
-            episode_steps = np.array([s[1] for s in scores])
-
-            if len(scores) < window:
-                print(f"Not enough episodes for a window size of {window}, reducing to {len(scores)}")
-                window = len(scores)
-
-            # Compute moving average
-            cumsum = np.cumsum(np.insert(episode_scores, 0, 0))
-            moving_avg = (cumsum[window:] - cumsum[:-window]) / window
-
-            # X axis: use the 'steps' from the center of each window
-            avg_steps = episode_steps[window - 1:]
-
-            # Plot
-            plt.figure(figsize=(8, 5))
-            plt.plot(avg_steps, moving_avg, label=f'{window}-episode moving average')
-            plt.xlabel('Steps')
-            plt.ylabel('Score (smoothed)')
-            plt.title('Smoothed Episode Scores Over Time')
-            plt.grid(True)
-            plt.tight_layout()
-            plt.legend()
-
-            plt.savefig('scores_over_time_smoothed.png')
-            plt.close()
-
-            current_eval += 1
-
-            next_eval += eval_every
+                save_resume_checkpoint(agent, dict(steps=steps, episodes=episodes, next_eval=next_eval,
+                                                   current_eval=current_eval), scores, scores_fname)
+        finally:
+            shutdown_dolphins(env)
+        print("Training stopped. Continue later with the same command plus --resume.", flush=True)
+        return
 
     # wait for our evaluations to finish before we quit the program
     for process in processes:
